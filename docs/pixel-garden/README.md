@@ -83,6 +83,7 @@ pixel_garden:
 ## 数据与更新
 
 - 构建时读取 [GitHub 的公开贡献日历](https://github.com/users/rD227/contributions)，不需要令牌。日期和贡献数保留 GitHub 的统计口径；配置时区决定组件的“今天”和周边界，并不重新归属 GitHub 已统计的贡献。
+- 配置 `gitlab_username` 后，构建器通过 GitLab 的公开推送记录发现仓库，再查询该账号的提交。提交按完整 SHA 去重，并按配置时区归入作者日期。GitLab 数据随网站构建更新。
 - 生成 `garden/data.json`、`garden/config.json` 与 `garden/week.svg`。构建失败时尝试读取 `.cache/pixel-garden/` 的本地缓存，并标记缓存状态；全无数据时显示不可用状态。
 - 可选的访客端更新使用 [GitHub Contributions API](https://github.com/grubersjoe/github-contributions-api)，这是独立的开源公共服务，并非 GitHub 官方 API；它缓存约一小时。组件也缓存一小时，访客请求不包含凭据，数据中只有日期和数量。禁用 `live_refresh` 可只使用本地生成的数据。
 - 公共 API 超时、离线、浏览器禁用存储时，仍可使用本地快照。页面标注数据更新时间，旧快照标注“缓存”，本周缺失数据标注待更新。

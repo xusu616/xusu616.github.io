@@ -298,18 +298,17 @@ test('generator writes a real snapshot, reuses cache on failure, and handles no 
   const cache = path.join(cacheDir, 'rD227.json');
   t.after(async () => {
     global.fetch = originalFetch;
-    await fs.unlink(cache).catch(() => {});
-    await fs.rmdir(cacheDir).catch(() => {});
-    await fs.rmdir(path.join(base, '.cache')).catch(() => {});
-    await fs.rmdir(base);
+    await fs.rm(base, { recursive: true, force: true });
   });
   global.fetch = async () => ({ ok: true, text: async () => calendar() });
   let routes = await generate(hexo);
   const route = name => routes.find(item => item.path === name);
-  assert.equal(JSON.parse(route('garden/config.json').data).snapshotUrl, '/blog/garden/data.json');
+  assert.equal(JSON.parse(route('garden/config.json').data).snapshotUrl, '/blog/garden/data.json?v=2');
   assert.equal(JSON.parse(route('garden/config.json').data).liveRefresh, false);
   assert.equal(JSON.parse(route('garden/config.json').data).spriteSheets, undefined);
-  hexo.source_dir = path.join(__dirname, '..', 'source');
+  const gardenDir = path.join(base, 'source', 'garden');
+  await fs.mkdir(gardenDir, { recursive: true });
+  await fs.symlink(path.join(__dirname, '..', 'source', 'garden', 'sprites'), path.join(gardenDir, 'sprites'), 'junction');
   routes = await generate(hexo);
   const sheets = JSON.parse(route('garden/config.json').data).spriteSheets;
   assert.deepEqual(Object.keys(sheets), ['spring', 'summer', 'autumn', 'winter']);
@@ -318,7 +317,8 @@ test('generator writes a real snapshot, reuses cache on failure, and handles no 
   const weeklySheets = JSON.parse(route('garden/config.json').data).weeklySpriteSheets;
   assert.equal(weeklySheets.winter.url, '/blog/garden/sprites/winter-weekly-v1.png');
   assert.equal(weeklySheets.winter.frames.length, 4);
-  assert.equal(JSON.parse(route('garden/data.json').data).contributions.length, 7);
+  const contributions = JSON.parse(route('garden/data.json').data).contributions;
+  assert.deepEqual(contributions.filter(day => day.date >= '2026-09-21' && day.date <= '2026-09-27'), parseCalendar(calendar()));
   global.fetch = async () => { throw new Error('offline'); };
   routes = await generate(hexo);
   assert.equal(JSON.parse(route('garden/data.json').data).stale, true);
@@ -329,4 +329,54 @@ test('generator writes a real snapshot, reuses cache on failure, and handles no 
   assert.equal(warnings.length, 2);
   hexo.config.pixel_garden.enable = false;
   assert.deepEqual(await generate(hexo), []);
+});
+
+test('generator counts unique GitLab commits on their author dates and discards legacy totals', async t => {
+  const base = await fs.mkdtemp(path.join(os.tmpdir(), 'pixel-garden-gitlab-test-'));
+  const originalFetch = global.fetch;
+  t.after(async () => {
+    global.fetch = originalFetch;
+    await fs.rm(base, { recursive: true, force: true });
+  });
+  const timezone = 'Asia/Shanghai';
+  const today = core.dateKey(new Date(), timezone);
+  const pushDate = core.shiftDate(today, -1);
+  const authorDate = core.shiftDate(today, -5);
+  const authoredAt = `${core.shiftDate(authorDate, -1)}T18:00:00Z`;
+  const legacy = { username: 'rD227', updatedAt: new Date().toISOString(), contributions: parseCalendar(calendar()) };
+  const cacheDir = path.join(base, '.cache', 'pixel-garden');
+  const cachePath = path.join(cacheDir, 'rD227.json');
+  await fs.mkdir(cacheDir, { recursive: true });
+  await fs.writeFile(cachePath, JSON.stringify({ ...legacy, contributions: [...legacy.contributions, { date: pushDate, count: 341 }] }));
+
+  const event = project_id => ({ project_id, created_at: `${pushDate}T09:19:00Z`, push_data: { ref_type: 'branch', commit_to: 'tip', commit_count: 390 } });
+  const commit = id => ({ id, authored_date: authoredAt, committed_date: `${pushDate}T09:19:00Z` });
+  const projects = [];
+  global.fetch = async url => {
+    const { hostname, pathname, searchParams } = new URL(url);
+    if (hostname === 'github.com') return { ok: true, text: async () => calendar() };
+    if (hostname === 'xusu616.gitlab.io') return { ok: true, json: async () => ({ ...legacy, contributions: [...legacy.contributions, { date: pushDate, count: 671 }] }) };
+    if (pathname.endsWith('/events')) {
+      const events = searchParams.get('page') === '1' ? Array(100).fill(event(1)) : [event(2)];
+      return { ok: true, json: async () => events };
+    }
+    if (pathname.endsWith('/repository/commits')) {
+      assert.equal(searchParams.get('author'), 'xusu616');
+      assert.equal(searchParams.get('all'), 'true');
+      const project = pathname.split('/')[4];
+      projects.push(project);
+      return { ok: true, json: async () => project === '1' ? [commit('a'), commit('b')] : [commit('a'), commit('c')] };
+    }
+    assert.fail(`Unexpected request: ${url}`);
+  };
+  const warnings = [];
+  const hexo = { base_dir: base, config: { pixel_garden: { username: 'rD227', gitlab_username: 'xusu616', timezone } }, log: { warn: message => warnings.push(message) } };
+  const routes = await generate(hexo);
+  const snapshot = JSON.parse(routes.find(route => route.path === 'garden/data.json').data);
+  const counts = new Map(snapshot.contributions.map(({ date, count }) => [date, count]));
+  assert.deepEqual(projects.sort(), ['1', '2']);
+  assert.equal(counts.get(authorDate), 3);
+  assert.equal(counts.get(pushDate), 0);
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(JSON.parse(await fs.readFile(cachePath, 'utf8')), snapshot);
 });
