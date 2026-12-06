@@ -11,11 +11,52 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const core = require('../source/js/pixel-garden-core');
-const { parseCalendar, generate } = require('../scripts/pixel-garden');
+const { parseCalendar, parseGitLabCalendar, generate } = require('../scripts/pixel-garden');
 
 function calendar() {
   return Array.from({ length: 7 }, (_, index) => `<td id="day-${index}" data-level="2" data-date="2026-09-${21 + index}"></td><tool-tip for="day-${index}">${index === 0 ? 'No' : index === 6 ? '1,234' : index} contributions on September.</tool-tip>`).join('');
 }
+
+test('a GitLab push contributes one event even when it contains old commits', () => {
+  const events = [
+    { created_at: '2026-11-19T01:46:12Z', push_data: { commit_count: 322 } },
+    { created_at: '2026-11-19T05:00:00Z', push_data: { commit_count: 1 } },
+    { created_at: '2026-11-18T23:30:00Z', push_data: { commit_count: 3 } }
+  ];
+  assert.deepEqual(core.gitLabPushContributions(events), [
+    { date: '2026-11-19', count: 2 }, { date: '2026-11-18', count: 1 }
+  ]);
+  assert.deepEqual(parseGitLabCalendar({ '2026-11-19': 15 }), [{ date: '2026-11-19', count: 15 }]);
+  assert.throws(() => parseGitLabCalendar({ message: 'rate limited' }));
+});
+
+test('generator discards legacy inflated totals and persists the last GitLab calendar', async t => {
+  const base = await fs.mkdtemp(path.join(os.tmpdir(), 'pixel-garden-sources-'));
+  const originalFetch = global.fetch;
+  t.after(async () => { global.fetch = originalFetch; await fs.rm(base, { recursive: true, force: true }); });
+  const today = core.dateKey(new Date(), 'Asia/Shanghai');
+  const old = { username: 'rD227', updatedAt: new Date().toISOString(), contributions: Array.from({ length: 7 }, (_, i) => ({ date: core.shiftDate(today, -i), count: i ? 0 : 341 })) };
+  const cacheDir = path.join(base, '.cache', 'pixel-garden');
+  await fs.mkdir(cacheDir, { recursive: true });
+  await fs.writeFile(path.join(cacheDir, 'rD227.json'), JSON.stringify(old));
+  let glCount = 15;
+  global.fetch = async url => {
+    if (url.includes('github.com/')) return { ok: true, text: async () => calendar() };
+    if (url.includes('gitlab.io/')) return { ok: true, json: async () => old };
+    if (glCount === null) throw new Error('offline');
+    return { ok: true, json: async () => ({ [today]: glCount }) };
+  };
+  const hexo = { base_dir: base, config: { pixel_garden: { username: 'rD227' } }, log: { warn() {} } };
+  const snapshot = async () => JSON.parse((await generate(hexo)).find(route => route.path === 'garden/data.json').data);
+  const count = data => data.contributions.find(day => day.date === today).count;
+  assert.equal(count(await snapshot()), 15);
+  glCount = null;
+  const cached = await snapshot();
+  assert.equal(count(cached), 15);
+  assert.equal(cached.stale, true);
+  glCount = 2;
+  assert.equal(count(await snapshot()), 2);
+});
 
 test('Shanghai date crosses midnight independently of the visitor timezone', () => {
   assert.equal(core.dateKey(new Date('2026-10-03T15:59:59Z'), 'Asia/Shanghai'), '2026-10-03');
@@ -309,6 +350,7 @@ test('generator writes a real snapshot, reuses cache on failure, and handles no 
   assert.equal(JSON.parse(route('garden/config.json').data).snapshotUrl, '/blog/garden/data.json');
   assert.equal(JSON.parse(route('garden/config.json').data).liveRefresh, false);
   assert.equal(JSON.parse(route('garden/config.json').data).spriteSheets, undefined);
+  assert.equal(JSON.parse(route('garden/data.json').data).contributions.find(day => day.date === '2026-09-27').count, 1234);
   hexo.source_dir = path.join(__dirname, '..', 'source');
   routes = await generate(hexo);
   const sheets = JSON.parse(route('garden/config.json').data).spriteSheets;
@@ -318,7 +360,7 @@ test('generator writes a real snapshot, reuses cache on failure, and handles no 
   const weeklySheets = JSON.parse(route('garden/config.json').data).weeklySpriteSheets;
   assert.equal(weeklySheets.winter.url, '/blog/garden/sprites/winter-weekly-v1.png');
   assert.equal(weeklySheets.winter.frames.length, 4);
-  assert.equal(JSON.parse(route('garden/data.json').data).contributions.length, 7);
+  hexo.source_dir = path.join(base, 'source');
   global.fetch = async () => { throw new Error('offline'); };
   routes = await generate(hexo);
   assert.equal(JSON.parse(route('garden/data.json').data).stale, true);

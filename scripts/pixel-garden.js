@@ -35,6 +35,22 @@ function validSnapshot(data, username) {
     data.contributions.every(item => /^\d{4}-\d{2}-\d{2}$/.test(item.date) && Number.isSafeInteger(item.count) && item.count >= 0);
 }
 
+const snapshotVersion = 2;
+
+function validSource(source, minimumDays = 0) {
+  return source && Number.isFinite(Date.parse(source.updatedAt)) &&
+    Array.isArray(source.contributions) && source.contributions.length >= minimumDays &&
+    source.contributions.every(item => /^\d{4}-\d{2}-\d{2}$/.test(item.date) && Number.isSafeInteger(item.count) && item.count >= 0);
+}
+
+function parseGitLabCalendar(calendar) {
+  if (!calendar || typeof calendar !== 'object' || Array.isArray(calendar)) throw new Error('Invalid GitLab calendar');
+  return Object.entries(calendar).map(([date, count]) => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isSafeInteger(count) || count < 0) throw new Error('Invalid GitLab calendar');
+    return { date, count };
+  });
+}
+
 // Merge two contribution lists by taking Math.max per date (never summing counts)
 // so local .git commits and GitHub contributions never double-count after unban.
 function mergeContributions(listA, listB, today) {
@@ -61,25 +77,6 @@ function mergeContributions(listA, listB, today) {
     .sort((a, b) => a.date.localeCompare(b.date));
 }
 
-// Parse GitLab public push events (branch commits only, deduplicated by commit_to SHA)
-function parseGitLabEvents(events, timezone) {
-  if (!Array.isArray(events)) return [];
-  const seenCommits = new Set();
-  const counts = new Map();
-  for (const ev of events) {
-    const pd = ev && ev.push_data;
-    if (!pd || pd.ref_type !== 'branch' || !pd.commit_to || !Number.isSafeInteger(pd.commit_count) || pd.commit_count <= 0) continue;
-    // Skip bulk initial branch imports from 2026-11-06/07 migration (where action_name is 'pushed new' with historical commits)
-    if (ev.created_at < '2026-11-07T01:40:00Z') continue;
-    if (ev.action_name === 'pushed new' && pd.commit_count > 1) continue;
-    const date = garden.dateKey(new Date(ev.created_at), timezone);
-    if (seenCommits.has(pd.commit_to)) continue;
-    seenCommits.add(pd.commit_to);
-    counts.set(date, (counts.get(date) || 0) + pd.commit_count);
-  }
-  return Array.from(counts.entries()).map(([date, count]) => ({ date, count }));
-}
-
 async function generate(hexo, options = {}) {
   const settings = hexo.config.pixel_garden;
   if (!settings || settings.enable === false) return [];
@@ -98,79 +95,58 @@ async function generate(hexo, options = {}) {
     if (!validSnapshot(options.snapshot, username)) throw new Error('Invalid contribution snapshot');
     snapshot = options.snapshot;
   } else {
+    // Old combined snapshots cannot distinguish an inflated push count from
+    // real GitHub or GitLab activity. Reuse only separately saved sources.
+    const sources = {};
+    function rememberSources(saved) {
+      if (!validSnapshot(saved, username) || saved.version !== snapshotVersion || !saved.sources) return;
+      for (const name of ['github', 'gitlab']) {
+        const value = saved.sources[name];
+        if (validSource(value, name === 'github' ? 7 : 0) &&
+            (!sources[name] || Date.parse(value.updatedAt) > Date.parse(sources[name].updatedAt))) sources[name] = value;
+      }
+    }
+    try { rememberSources(JSON.parse(await fs.readFile(cachePath, 'utf8'))); } catch (_) { /* No saved source cache. */ }
+    try {
+      const response = await fetch(`https://${encodeURIComponent(gitlabUsername)}.gitlab.io/garden/data.json`, {
+        headers: { 'User-Agent': 'Hexo-Pixel-Garden' }, signal: AbortSignal.timeout(8000)
+      });
+      if (response.ok) rememberSources(await response.json());
+    } catch (_) { /* A previous deployment is optional. */ }
+
+    let stale = false;
     try {
       const response = await fetch(`https://github.com/users/${encodeURIComponent(username)}/contributions`, {
         headers: { 'Accept-Language': 'en', 'User-Agent': 'Hexo-Pixel-Garden' },
         signal: AbortSignal.timeout(12000)
       });
       if (!response.ok) throw new Error(`GitHub returned ${response.status}`);
-      snapshot = { username, updatedAt: new Date().toISOString(), source: 'github', contributions: parseCalendar(await response.text()) };
+      sources.github = { updatedAt: new Date().toISOString(), contributions: parseCalendar(await response.text()) };
     } catch (error) {
       hexo.log.warn(`[pixel-garden] ${error.message}; using local/cache fallback if available`);
-      try {
-        const cached = JSON.parse(await fs.readFile(cachePath, 'utf8'));
-        if (validSnapshot(cached, username)) snapshot = { ...cached, stale: true };
-      } catch (_) { /* The widget explicitly labels unavailable data. */ }
+      stale = Boolean(sources.github);
     }
     try {
-      const cached = JSON.parse(await fs.readFile(cachePath, 'utf8'));
-      if (validSnapshot(cached, username)) {
-        snapshot.contributions = mergeContributions(snapshot.contributions, cached.contributions, today);
-        snapshot.unavailable = false;
-      }
-    } catch (_) { /* Cache may not exist yet. */ }
-    try {
-      const prevOnline = await fetch(`https://${encodeURIComponent(gitlabUsername)}.gitlab.io/garden/data.json`, {
-        headers: { 'User-Agent': 'Hexo-Pixel-Garden' },
-        signal: AbortSignal.timeout(8000)
+      const response = await fetch(`https://gitlab.com/users/${encodeURIComponent(gitlabUsername)}/calendar.json`, {
+        headers: { 'User-Agent': 'Hexo-Pixel-Garden' }, signal: AbortSignal.timeout(10000)
       });
-      if (prevOnline.ok) {
-        const prevData = await prevOnline.json();
-        if (validSnapshot(prevData, username)) {
-          snapshot.contributions = mergeContributions(snapshot.contributions, prevData.contributions, today);
-          snapshot.unavailable = false;
-        }
-      }
-    } catch (_) { /* Online published snapshot optional. */ }
+      if (!response.ok) throw new Error(`GitLab returned ${response.status}`);
+      sources.gitlab = { updatedAt: new Date().toISOString(), contributions: parseGitLabCalendar(await response.json()) };
+    } catch (_) { if (sources.gitlab) stale = true; }
+
+    let localSnap;
     try {
-      const localSnap = JSON.parse(await fs.readFile(localSnapshotPath, 'utf8'));
-      if (validSnapshot(localSnap, username)) {
-        const merged = mergeContributions(snapshot.contributions, localSnap.contributions, today);
-        snapshot = {
-          username,
-          updatedAt: new Date().toISOString(),
-          source: snapshot.unavailable ? 'local-git' : 'merged',
-          contributions: merged,
-          unavailable: false
-        };
-      }
-    } catch (_) { /* Optional local git snapshot not present or invalid. */ }
-    try {
-      const allGlEvents = [];
-      for (let page = 1; page <= 5; page++) {
-        const glRes = await fetch(`https://gitlab.com/api/v4/users/${encodeURIComponent(gitlabUsername)}/events?action=pushed&per_page=100&page=${page}`, {
-          headers: { 'User-Agent': 'Hexo-Pixel-Garden' },
-          signal: AbortSignal.timeout(10000)
-        });
-        if (!glRes.ok) break;
-        const pageEvents = await glRes.json();
-        if (!Array.isArray(pageEvents) || pageEvents.length === 0) break;
-        allGlEvents.push(...pageEvents);
-        if (pageEvents.length < 100 || pageEvents[pageEvents.length - 1].created_at < '2026-11-07T01:40:00Z') break;
-      }
-      const glContribs = parseGitLabEvents(allGlEvents, timezone);
-      if (glContribs.length > 0) {
-        snapshot = {
-          username,
-          updatedAt: new Date().toISOString(),
-          source: 'merged',
-          contributions: mergeContributions(snapshot.contributions, glContribs, today),
-          unavailable: false
-        };
-      }
-    } catch (_) { /* GitLab live events optional fallback. */ }
+      const value = JSON.parse(await fs.readFile(localSnapshotPath, 'utf8'));
+      if (validSnapshot(value, username)) localSnap = value;
+    } catch (_) { /* Optional local git snapshot. */ }
+    if (sources.github || sources.gitlab || localSnap) {
+      const contributions = mergeContributions(sources.github?.contributions, sources.gitlab?.contributions, today);
+      const updatedAt = [sources.github?.updatedAt, sources.gitlab?.updatedAt, localSnap?.updatedAt].filter(Boolean).sort().at(-1);
+      snapshot = { username, updatedAt, source: 'merged', version: snapshotVersion, sources,
+        contributions: mergeContributions(contributions, localSnap?.contributions, today), unavailable: false, stale };
+    }
   }
-  if (options.snapshot === undefined && !snapshot.unavailable && !snapshot.stale) {
+  if (options.snapshot === undefined && !snapshot.unavailable) {
     try {
       await fs.mkdir(path.dirname(cachePath), { recursive: true });
       await fs.writeFile(cachePath, JSON.stringify(snapshot));
@@ -199,7 +175,7 @@ async function generate(hexo, options = {}) {
       return [name, `${root}garden/sprites/${file}`];
     }));
   } catch (_) { /* The garden still renders when optional decorations are unavailable. */ }
-  const config = { enable: true, username, timezone, hemisphere, liveRefresh: settings.live_refresh !== false,
+  const config = { enable: true, username, gitlabUsername, timezone, hemisphere, liveRefresh: settings.live_refresh !== false,
     snapshotUrl: `${root}garden/data.json`, spriteSheets, weeklySpriteSheets, decorationSprites };
   return [
     { path: 'garden/config.json', data: JSON.stringify(config) },
@@ -209,4 +185,4 @@ async function generate(hexo, options = {}) {
 }
 
 if (typeof hexo !== 'undefined') hexo.extend.generator.register('pixel-garden', () => generate(hexo));
-module.exports = { parseCalendar, validSnapshot, generate };
+module.exports = { parseCalendar, parseGitLabCalendar, validSnapshot, generate };

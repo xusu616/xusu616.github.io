@@ -307,5 +307,18 @@
     return `<svg xmlns="http://www.w3.org/2000/svg" width="280" height="208" viewBox="0 0 280 208" role="img" aria-label="${escape(`${username} · ${total}`)}"><rect width="280" height="208" rx="12" fill="#fffaf3"/><g font-family="system-ui, sans-serif" fill="#655a47"><text x="16" y="26" font-size="14" font-weight="600">${VIEW_TITLES.week}</text><text x="264" y="25" font-size="11" text-anchor="end">${PALETTES[week.season].label}</text><text x="16" y="45" font-size="10">${date}</text></g><svg x="16" y="55" width="248" height="124" viewBox="0 0 224 112">${renderScene(week).replace(/^<svg[^>]*>|<\/svg>$/g, '')}</svg><text x="16" y="196" font-family="system-ui, sans-serif" font-size="11" fill="#655a47">${escape(total)} · @${escape(username)}</text></svg>`;
   }
 
-  return { PALETTES, STAGES, VIEW_TITLES, WEEKDAYS, escape, dateKey, shiftDate, shiftMonth, seasonFor, stageFor, decorationFor, specialDatesFor, makeWeek, makeMonth, dayDescription, renderScene, renderMonth, renderWeather, renderBadge };
+  // GitLab's contribution calendar counts push events, not the commits carried by a push.
+  function gitLabPushContributions(events) {
+    if (!Array.isArray(events)) return [];
+    const counts = new Map();
+    for (const event of events) {
+      const timestamp = Date.parse(event && event.created_at);
+      if (!Number.isFinite(timestamp)) continue;
+      const date = new Date(timestamp).toISOString().slice(0, 10);
+      counts.set(date, (counts.get(date) || 0) + 1);
+    }
+    return Array.from(counts, ([date, count]) => ({ date, count }));
+  }
+
+  return { PALETTES, STAGES, VIEW_TITLES, WEEKDAYS, escape, dateKey, shiftDate, shiftMonth, seasonFor, stageFor, decorationFor, specialDatesFor, makeWeek, makeMonth, dayDescription, renderScene, renderMonth, renderWeather, renderBadge, gitLabPushContributions };
 });
