@@ -11,52 +11,11 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const core = require('../source/js/pixel-garden-core');
-const { parseCalendar, parseGitLabCalendar, generate } = require('../scripts/pixel-garden');
+const { parseCalendar, generate } = require('../scripts/pixel-garden');
 
 function calendar() {
   return Array.from({ length: 7 }, (_, index) => `<td id="day-${index}" data-level="2" data-date="2026-09-${21 + index}"></td><tool-tip for="day-${index}">${index === 0 ? 'No' : index === 6 ? '1,234' : index} contributions on September.</tool-tip>`).join('');
 }
-
-test('a GitLab push contributes one event even when it contains old commits', () => {
-  const events = [
-    { created_at: '2026-11-19T01:46:12Z', push_data: { commit_count: 322 } },
-    { created_at: '2026-11-19T05:00:00Z', push_data: { commit_count: 1 } },
-    { created_at: '2026-11-18T23:30:00Z', push_data: { commit_count: 3 } }
-  ];
-  assert.deepEqual(core.gitLabPushContributions(events), [
-    { date: '2026-11-19', count: 2 }, { date: '2026-11-18', count: 1 }
-  ]);
-  assert.deepEqual(parseGitLabCalendar({ '2026-11-19': 15 }), [{ date: '2026-11-19', count: 15 }]);
-  assert.throws(() => parseGitLabCalendar({ message: 'rate limited' }));
-});
-
-test('generator discards legacy inflated totals and persists the last GitLab calendar', async t => {
-  const base = await fs.mkdtemp(path.join(os.tmpdir(), 'pixel-garden-sources-'));
-  const originalFetch = global.fetch;
-  t.after(async () => { global.fetch = originalFetch; await fs.rm(base, { recursive: true, force: true }); });
-  const today = core.dateKey(new Date(), 'Asia/Shanghai');
-  const old = { username: 'rD227', updatedAt: new Date().toISOString(), contributions: Array.from({ length: 7 }, (_, i) => ({ date: core.shiftDate(today, -i), count: i ? 0 : 341 })) };
-  const cacheDir = path.join(base, '.cache', 'pixel-garden');
-  await fs.mkdir(cacheDir, { recursive: true });
-  await fs.writeFile(path.join(cacheDir, 'rD227.json'), JSON.stringify(old));
-  let glCount = 15;
-  global.fetch = async url => {
-    if (url.includes('github.com/')) return { ok: true, text: async () => calendar() };
-    if (url.includes('gitlab.io/')) return { ok: true, json: async () => old };
-    if (glCount === null) throw new Error('offline');
-    return { ok: true, json: async () => ({ [today]: glCount }) };
-  };
-  const hexo = { base_dir: base, config: { pixel_garden: { username: 'rD227' } }, log: { warn() {} } };
-  const snapshot = async () => JSON.parse((await generate(hexo)).find(route => route.path === 'garden/data.json').data);
-  const count = data => data.contributions.find(day => day.date === today).count;
-  assert.equal(count(await snapshot()), 15);
-  glCount = null;
-  const cached = await snapshot();
-  assert.equal(count(cached), 15);
-  assert.equal(cached.stale, true);
-  glCount = 2;
-  assert.equal(count(await snapshot()), 2);
-});
 
 test('Shanghai date crosses midnight independently of the visitor timezone', () => {
   assert.equal(core.dateKey(new Date('2026-10-03T15:59:59Z'), 'Asia/Shanghai'), '2026-10-03');
@@ -339,15 +298,12 @@ test('generator writes a real snapshot, reuses cache on failure, and handles no 
   const cache = path.join(cacheDir, 'rD227.json');
   t.after(async () => {
     global.fetch = originalFetch;
-    await fs.unlink(cache).catch(() => {});
-    await fs.rmdir(cacheDir).catch(() => {});
-    await fs.rmdir(path.join(base, '.cache')).catch(() => {});
-    await fs.rmdir(base);
+    await fs.rm(base, { recursive: true, force: true });
   });
   global.fetch = async () => ({ ok: true, text: async () => calendar() });
   let routes = await generate(hexo);
   const route = name => routes.find(item => item.path === name);
-  assert.equal(JSON.parse(route('garden/config.json').data).snapshotUrl, '/blog/garden/data.json');
+  assert.equal(JSON.parse(route('garden/config.json').data).snapshotUrl, '/blog/garden/data.json?v=3');
   assert.equal(JSON.parse(route('garden/config.json').data).liveRefresh, false);
   assert.equal(JSON.parse(route('garden/config.json').data).spriteSheets, undefined);
   assert.equal(JSON.parse(route('garden/data.json').data).contributions.find(day => day.date === '2026-09-27').count, 1234);
@@ -371,4 +327,71 @@ test('generator writes a real snapshot, reuses cache on failure, and handles no 
   assert.equal(warnings.length, 2);
   hexo.config.pixel_garden.enable = false;
   assert.deepEqual(await generate(hexo), []);
+});
+
+test('generator counts unique GitLab commits on their author dates and discards legacy totals', async t => {
+  const base = await fs.mkdtemp(path.join(os.tmpdir(), 'pixel-garden-gitlab-test-'));
+  const originalFetch = global.fetch;
+  t.after(async () => {
+    global.fetch = originalFetch;
+    await fs.rm(base, { recursive: true, force: true });
+  });
+  const timezone = 'Asia/Shanghai';
+  const today = core.dateKey(new Date(), timezone);
+  const pushDate = core.shiftDate(today, -1);
+  const authorDate = core.shiftDate(today, -5);
+  const authoredAt = `${core.shiftDate(authorDate, -1)}T18:00:00Z`;
+  const legacy = { username: 'rD227', updatedAt: new Date().toISOString(), contributions: parseCalendar(calendar()) };
+  const cacheDir = path.join(base, '.cache', 'pixel-garden');
+  const cachePath = path.join(cacheDir, 'rD227.json');
+  await fs.mkdir(cacheDir, { recursive: true });
+  await fs.writeFile(cachePath, JSON.stringify({ ...legacy, contributions: [...legacy.contributions, { date: pushDate, count: 341 }] }));
+
+  const event = project_id => ({ project_id, created_at: `${pushDate}T09:19:00Z`, push_data: { ref_type: 'branch', commit_to: 'tip', commit_count: 390 } });
+  const commit = id => ({ id, authored_date: authoredAt, committed_date: `${pushDate}T09:19:00Z` });
+  const projects = [];
+  let gitlabResponse = 3;
+  global.fetch = async url => {
+    const { hostname, pathname, searchParams } = new URL(url);
+    if (hostname === 'github.com') return { ok: true, text: async () => calendar() };
+    if (hostname === 'xusu616.gitlab.io') return { ok: true, json: async () => ({ ...legacy, contributions: [...legacy.contributions, { date: pushDate, count: 671 }] }) };
+    if (pathname.endsWith('/events')) {
+      const events = searchParams.get('page') === '1' ? Array(100).fill(event(1)) : [event(2)];
+      return { ok: true, json: async () => events };
+    }
+    if (pathname.endsWith('/repository/commits')) {
+      assert.equal(searchParams.get('author'), 'xusu616');
+      assert.equal(searchParams.get('all'), 'true');
+      const project = pathname.split('/')[4];
+      projects.push(project);
+      if (gitlabResponse === null && project === '2') return { ok: false, status: 503 };
+      const commits = gitlabResponse === 1 ? [commit('a')] :
+        project === '1' ? [commit('a'), commit('b')] : [commit('a'), commit('c')];
+      return { ok: true, json: async () => commits };
+    }
+    assert.fail(`Unexpected request: ${url}`);
+  };
+  const warnings = [];
+  const hexo = { base_dir: base, config: { pixel_garden: { username: 'rD227', gitlab_username: 'xusu616', timezone } }, log: { warn: message => warnings.push(message) } };
+  const routes = await generate(hexo);
+  const snapshot = JSON.parse(routes.find(route => route.path === 'garden/data.json').data);
+  const counts = new Map(snapshot.contributions.map(({ date, count }) => [date, count]));
+  assert.deepEqual(projects.sort(), ['1', '2']);
+  assert.equal(counts.get(authorDate), 3);
+  assert.equal(counts.get(pushDate), 0);
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(JSON.parse(await fs.readFile(cachePath, 'utf8')), snapshot);
+
+  async function updatedSnapshot() {
+    const updatedRoutes = await generate(hexo);
+    return JSON.parse(updatedRoutes.find(route => route.path === 'garden/data.json').data);
+  }
+  gitlabResponse = null;
+  const cached = await updatedSnapshot();
+  assert.equal(cached.stale, true);
+  assert.equal(cached.contributions.find(day => day.date === authorDate).count, 3);
+  gitlabResponse = 1;
+  const recovered = await updatedSnapshot();
+  assert.equal(recovered.stale, false);
+  assert.equal(recovered.contributions.find(day => day.date === authorDate).count, 1);
 });

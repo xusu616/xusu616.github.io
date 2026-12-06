@@ -46,7 +46,7 @@
   function writeStorage(key, value) {
     try { localStorage.setItem(key, JSON.stringify(value)); } catch (_) { /* Storage may be disabled. */ }
   }
-  function cacheKey() { return `pixel-garden-v5:${config.username}`; }
+  function cacheKey() { return `pixel-garden-v6:${config.username}`; }
   function cachedData() {
     const cached = readStorage(cacheKey());
     return valid(cached) ? cached : null;
@@ -418,13 +418,6 @@
     } catch (_) { /* A local or live copy may still be usable. */ }
     const freshCache = cacheMatchesSnapshot && cached && Date.now() - Date.parse(cached.updatedAt) < CACHE_TTL && core.makeWeek(cached.contributions, currentDay, config.hemisphere).complete;
     if (config.liveRefresh && !freshCache) {
-      try {
-        const glEvents = (await readJson(`https://gitlab.com/api/v4/users/${encodeURIComponent(config.gitlabUsername || 'xusu616')}/events?action=pushed&per_page=100`)).value;
-        const glContribs = core.gitLabPushContributions(glEvents);
-        if (glContribs.length > 0 && data && valid(data)) {
-          update({ ...data, updatedAt: new Date().toISOString(), contributions: mergeContributionLists(data.contributions, glContribs) });
-        }
-      } catch (_) { /* Optional GitLab live events refresh. */ }
       try {
         const response = await readJson(`https://github-contributions-api.jogruber.de/v4/${encodeURIComponent(config.username)}?y=last`);
         const live = { username: config.username, source: 'contributions-api', updatedAt: new Date(Date.now() - Math.max(0, response.age) * 1000).toISOString(), contributions: response.value.contributions };

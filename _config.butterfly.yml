@@ -1226,8 +1226,8 @@ inject:
         });
       </script>
 
-    - <script src="/js/pixel-garden-core.js?v=14" defer></script>
-    - <script src="/js/pixel-garden.js?v=18" data-config="/garden/config.json" defer></script>
+    - <script src="/js/pixel-garden-core.js?v=15" defer></script>
+    - <script src="/js/pixel-garden.js?v=20" data-config="/garden/config.json?v=3" defer></script>
     - <script src="/js/counter-fallback.js?v=2"></script>
 
 # CDN Settings
