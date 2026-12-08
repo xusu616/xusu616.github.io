@@ -26,7 +26,8 @@ if (!svg) throw new Error('Pixel Cat SVG missing from widget.yml');
 const body = group(svg[0], '<g class="pixel-cat-body">');
 const playing = group(svg[0], '<g class="pixel-cat-state" data-state="playing">')
   .replace('class="pixel-cat-state"', 'class="pixel-cat-state active"');
-const cat = `<svg class="pixel-cat-svg pc-loader-svg" viewBox="0 0 26 15" width="156" height="90" shape-rendering="crispEdges" aria-hidden="true">${body}${playing}</svg>`;
+const hat = group(svg[0], '<g class="pixel-cat-hat">');
+const cat = `<svg class="pixel-cat-svg pc-loader-svg" viewBox="0 -4 26 19" width="156" height="114" shape-rendering="crispEdges" aria-hidden="true">${body}${playing}${hat}</svg>`;
 const loader = `<div id="pixel-cat-preloader" class="pc-preloader">
   <div class="pc-loader-content">
     <div class="pc-loader-stage" aria-hidden="true">
@@ -40,6 +41,6 @@ const initialize = fs.readFileSync(path.join(hexo.source_dir, 'js', 'pixel-cat-p
 hexo.extend.filter.register('after_render:html', html => {
   if (!/<body\b/i.test(html)) return html;
   return html
-    .replace('</head>', '<link rel="stylesheet" href="/css/pixel-cat-preloader.css?v=4"></head>')
+    .replace('</head>', '<link rel="stylesheet" href="/css/pixel-cat-preloader.css?v=5"></head>')
     .replace(/<body\b[^>]*>/i, match => `${match}${loader}<script>${initialize}</script>`);
 });

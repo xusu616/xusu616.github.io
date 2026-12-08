@@ -105,7 +105,7 @@ theme: butterfly
 # Open-source weekly pixel garden (Monday to Sunday).
 pixel_garden:
   enable: true
-  username: rD227
+  username: xusu616
   gitlab_username: xusu616
   timezone: Asia/Shanghai
   hemisphere: north

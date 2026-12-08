@@ -77,7 +77,7 @@ html[data-theme="dark"] .pc-preloader {
   color-scheme: only light;
   display: block;
   width: 156px;
-  height: 90px;
+  height: 114px;
 }
 
 .pc-loader-svg .pixel-cat-state { display: inline; }

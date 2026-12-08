@@ -37,7 +37,7 @@
   }
   function valid(value) {
     return value && value.username === config.username && Number.isFinite(Date.parse(value.updatedAt)) &&
-      Array.isArray(value.contributions) && value.contributions.length >= 7 &&
+      Array.isArray(value.contributions) && value.contributions.length > 0 &&
       value.contributions.every(item => /^\d{4}-\d{2}-\d{2}$/.test(item.date) && Number.isSafeInteger(item.count) && item.count >= 0);
   }
   function readStorage(key) {
@@ -412,18 +412,39 @@
     try {
       const snapshot = (await readJson(config.snapshotUrl)).value;
       if (valid(snapshot)) {
-        cacheMatchesSnapshot = Boolean(cached && cached.snapshotUpdatedAt === snapshot.updatedAt);
-        update(cacheMatchesSnapshot ? cached : { ...snapshot, snapshotUpdatedAt: snapshot.updatedAt });
+        cacheMatchesSnapshot = Boolean(cached && snapshot.revision && cached.snapshotRevision === snapshot.revision);
+        const next = cacheMatchesSnapshot ? { ...cached, stale: snapshot.stale } :
+          { ...snapshot, snapshotUpdatedAt: snapshot.updatedAt, snapshotRevision: snapshot.revision };
+        // A clean server build can temporarily lack a source that this browser
+        // already confirmed. Restore only that source, never an old mixed total.
+        if (snapshot.stale && cached?.version === snapshot.version && cached.sources) {
+          next.sources = { ...next.sources };
+          for (const [name, source] of Object.entries(cached.sources)) {
+            if (!source || !Number.isFinite(Date.parse(source.updatedAt)) || !Array.isArray(source.contributions)) continue;
+            if (name === 'gitlab' && next.sources.gitlab) {
+              next.sources.gitlab = core.mergeGitLabSources(source, next.sources.gitlab, currentDay);
+              next.contributions = mergeContributionLists(next.contributions, next.sources.gitlab.contributions);
+            } else if (!next.sources[name]) {
+              next.sources[name] = source;
+              next.contributions = mergeContributionLists(next.contributions, source.contributions);
+            }
+          }
+          // The source merge can legitimately correct a stale mixed total
+          // downward. Rebuild from source-owned values, including local history.
+          next.contributions = Object.values(next.sources).reduce((days, source) =>
+            mergeContributionLists(days, source.contributions), []);
+        }
+        update(next);
       }
     } catch (_) { /* A local or live copy may still be usable. */ }
-    const freshCache = cacheMatchesSnapshot && cached && Date.now() - Date.parse(cached.updatedAt) < CACHE_TTL && core.makeWeek(cached.contributions, currentDay, config.hemisphere).complete;
+    const freshCache = cacheMatchesSnapshot && cached && !cached.stale && Date.now() - Date.parse(cached.updatedAt) < CACHE_TTL && core.makeWeek(cached.contributions, currentDay, config.hemisphere).complete;
     if (config.liveRefresh && !freshCache) {
       try {
         const response = await readJson(`https://github-contributions-api.jogruber.de/v4/${encodeURIComponent(config.username)}?y=last`);
         const live = { username: config.username, source: 'contributions-api', updatedAt: new Date(Date.now() - Math.max(0, response.age) * 1000).toISOString(), contributions: response.value.contributions };
         if (valid(live)) {
           const mergedLive = data && valid(data)
-            ? { ...live, snapshotUpdatedAt: data.snapshotUpdatedAt, updatedAt: Date.parse(live.updatedAt) >= Date.parse(data.updatedAt) ? live.updatedAt : data.updatedAt, contributions: mergeContributionLists(data.contributions, live.contributions) }
+            ? { ...data, ...live, sources: { ...data.sources, github: { updatedAt: live.updatedAt, contributions: live.contributions } }, snapshotUpdatedAt: data.snapshotUpdatedAt, updatedAt: Date.parse(live.updatedAt) >= Date.parse(data.updatedAt) ? live.updatedAt : data.updatedAt, contributions: mergeContributionLists(data.contributions, live.contributions) }
             : live;
           if (!data || !valid(data) || !core.makeWeek(data.contributions, currentDay, config.hemisphere).complete || core.makeWeek(mergedLive.contributions, currentDay, config.hemisphere).complete) {
             update(mergedLive);

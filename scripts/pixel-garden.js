@@ -8,10 +8,21 @@
 
 const fs = require('node:fs/promises');
 const path = require('node:path');
+const { createHash, randomUUID } = require('node:crypto');
 const garden = require('../source/js/pixel-garden-core');
-const SNAPSHOT_VERSION = 3;
+const SNAPSHOT_VERSION = 4;
 const GITLAB_PAGE_SIZE = 100;
-const GITLAB_PROJECT_BATCH_SIZE = 6;
+
+async function saveCache(file, value) {
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  const temporary = `${file}.${randomUUID()}.tmp`;
+  try {
+    await fs.writeFile(temporary, JSON.stringify(value));
+    await fs.rename(temporary, file);
+  } finally {
+    await fs.rm(temporary, { force: true });
+  }
+}
 
 // Read GitHub's public calendar directly at build time; no token or paid service.
 function parseCalendar(html) {
@@ -34,7 +45,7 @@ function parseCalendar(html) {
 
 function validSnapshot(data, username) {
   return data && data.username === username && Number.isFinite(Date.parse(data.updatedAt)) &&
-    Array.isArray(data.contributions) && data.contributions.length >= 7 &&
+    Array.isArray(data.contributions) && data.contributions.length > 0 &&
     data.contributions.every(item => /^\d{4}-\d{2}-\d{2}$/.test(item.date) && Number.isSafeInteger(item.count) && item.count >= 0);
 }
 
@@ -45,7 +56,7 @@ function validSource(source, minimumDays = 0) {
 }
 
 // Daily totals can overlap across GitHub, GitLab and the local snapshot.
-function mergeContributions(listA, listB, today) {
+function mergeContributions(listA, listB) {
   const map = new Map();
   for (const list of [listA, listB]) {
     if (!Array.isArray(list)) continue;
@@ -56,27 +67,23 @@ function mergeContributions(listA, listB, today) {
       }
     }
   }
-  // Ensure all days from 2025-01-01 (or -730 days) up to today have at least 0
-  // so scrolling backward in Month/Week view never shows '?' (count: null) while GitHub is unavailable.
-  if (today && /^\d{4}-\d{2}-\d{2}$/.test(today)) {
-    for (let offset = -730; offset <= 0; offset++) {
-      const date = garden.shiftDate(today, offset);
-      if (date >= '2025-01-01' && !map.has(date)) map.set(date, 0);
-    }
-  }
   return Array.from(map.entries())
     .map(([date, count]) => ({ date, count }))
     .sort((a, b) => a.date.localeCompare(b.date));
 }
 
-async function* gitLabPages(endpoint, params, maxPages = Infinity) {
-  for (let page = 1; page <= maxPages; page++) {
+async function* gitLabPages(endpoint, params) {
+  for (let page = 1; ; page++) {
     const query = new URLSearchParams({ ...params, per_page: GITLAB_PAGE_SIZE, page });
     const response = await fetch(`https://gitlab.com/api/v4/${endpoint}?${query}`, {
       headers: { 'User-Agent': 'Hexo-Pixel-Garden' },
       signal: AbortSignal.timeout(10000)
     });
-    if (!response.ok) throw new Error(`GitLab returned HTTP ${response.status} for ${endpoint}`);
+    if (!response.ok) {
+      const error = new Error(`GitLab returned HTTP ${response.status} for ${endpoint}`);
+      error.status = response.status;
+      throw error;
+    }
     const items = await response.json();
     if (!Array.isArray(items)) throw new Error(`Invalid GitLab response for ${endpoint}`);
     yield items;
@@ -84,40 +91,70 @@ async function* gitLabPages(endpoint, params, maxPages = Infinity) {
   }
 }
 
-async function fetchGitLabContributions(username, timezone, today) {
-  const projects = new Set();
+async function fetchGitLabContributions(username, timezone, today, cached) {
+  const eventsByProject = new Map();
+  const earliest = garden.shiftDate(today, -730);
   // Push activity identifies repositories. Counts come from their commit records.
-  for await (const events of gitLabPages(`users/${encodeURIComponent(username)}/events`, { action: 'pushed' }, 5)) {
+  for await (const events of gitLabPages(`users/${encodeURIComponent(username)}/events`, { action: 'pushed', after: earliest })) {
     for (const event of events) {
-      if (event?.push_data?.ref_type === 'branch' && Number.isSafeInteger(event.project_id)) projects.add(event.project_id);
+      if (event?.push_data?.ref_type === 'branch' && Number.isSafeInteger(event.project_id) &&
+          !eventsByProject.has(event.project_id)) eventsByProject.set(event.project_id, event.created_at);
     }
   }
 
-  const earliest = garden.shiftDate(today, -730);
   const since = `${garden.shiftDate(earliest, -1)}T00:00:00Z`;
-  const seen = new Set();
-  const counts = new Map();
-  const projectIds = [...projects];
+  const projects = garden.gitLabProjects(cached);
   const failures = [];
-  for (let index = 0; index < projectIds.length; index += GITLAB_PROJECT_BATCH_SIZE) {
-    const results = await Promise.allSettled(projectIds.slice(index, index + GITLAB_PROJECT_BATCH_SIZE).map(async projectId => {
+  let refreshed = 0;
+  for (const [projectId, lastEvent] of eventsByProject) {
+    if (projects[projectId]?.lastEvent === lastEvent) continue;
+    try {
+      const records = new Map();
       const pages = gitLabPages(`projects/${projectId}/repository/commits`, { all: true, author: username, since });
       for await (const commits of pages) {
         for (const commit of commits) {
-          if (!commit?.id || seen.has(commit.id) || !Number.isFinite(Date.parse(commit.authored_date))) continue;
+          if (!commit?.id || !Number.isFinite(Date.parse(commit.authored_date))) continue;
           const date = garden.dateKey(new Date(commit.authored_date), timezone);
-          if (date < earliest || date > today) continue;
-          seen.add(commit.id);
-          counts.set(date, (counts.get(date) || 0) + 1);
+          // Keep future author dates in the repository cache. A build crossing
+          // midnight must not permanently lose them when lastEvent is reused.
+          if (date < earliest) continue;
+          records.set(commit.id, { id: commit.id, date });
         }
       }
-    }));
-    for (const result of results) {
-      if (result.status === 'rejected') failures.push(result.reason.message);
+      // Replace a repository only after every page has arrived. Failed pages
+      // cannot erase its previous complete result or other repositories.
+      projects[projectId] = { lastEvent, updatedAt: new Date().toISOString(), commits: [...records.values()] };
+      refreshed++;
+    } catch (error) {
+      failures.push(error.message);
+      // Stop this update at the server's rate limit; keep completed repositories
+      // and fetch the remaining ones on a later build without repeating them.
+      if (error.status === 429) break;
     }
   }
-  if (failures.length) throw new Error(`GitLab commit history incomplete (${failures.length} projects): ${failures[0]}`);
-  return Array.from(counts.entries()).map(([date, count]) => ({ date, count }));
+  const seen = new Set();
+  const counts = new Map();
+  for (const project of Object.values(projects)) {
+    for (const commit of project.commits) {
+      if (seen.has(commit.id) || commit.date < earliest || commit.date > today) continue;
+      seen.add(commit.id);
+      counts.set(commit.date, (counts.get(commit.date) || 0) + 1);
+    }
+  }
+  if (failures.length && !cached && !refreshed) throw new Error(failures[0]);
+  if (!failures.length) {
+    // Only a complete GitLab collection establishes zero-commit days. Merging
+    // partial sources must never invent zeros for dates that were not fetched.
+    for (let offset = -730; offset <= 0; offset++) {
+      const date = garden.shiftDate(today, offset);
+      if (date >= '2025-01-01' && !counts.has(date)) counts.set(date, 0);
+    }
+  }
+  const contributions = [...counts].map(([date, count]) => ({ date, count }));
+  const result = { username, timezone, projects, stale: failures.length > 0, errors: failures,
+    updatedAt: failures.length && !refreshed && cached ? cached.updatedAt : new Date().toISOString(),
+    contributions };
+  return failures.length && cached ? garden.mergeGitLabSources(cached, result, today) : result;
 }
 
 async function generate(hexo, options = {}) {
@@ -132,6 +169,7 @@ async function generate(hexo, options = {}) {
   const sourceDir = hexo.source_dir || path.join(hexo.base_dir, 'source');
   const cachePath = path.join(hexo.base_dir, '.cache', 'pixel-garden', `${username}.json`);
   const localSnapshotPath = path.join(sourceDir, 'garden', 'local-snapshot.json');
+  const gitlabSnapshotPath = path.join(sourceDir, 'garden', 'gitlab-snapshot.json');
   let snapshot = { username, updatedAt: null, source: 'github', contributions: [], unavailable: true };
   // Standalone builds can supply an offline snapshot without requesting GitHub.
   if (options.snapshot !== undefined) {
@@ -141,16 +179,38 @@ async function generate(hexo, options = {}) {
     // Old combined snapshots cannot distinguish an inflated push count from
     // real GitHub or GitLab activity. Reuse only separately saved sources.
     const sources = {};
+    function rememberSource(name, value) {
+      if (!validSource(value, name === 'github' ? 7 : 0) ||
+          (name === 'gitlab' && (!gitlabUsername || value.username !== gitlabUsername || value.timezone !== timezone))) return;
+      if (name === 'gitlab' && sources.gitlab) sources.gitlab = garden.mergeGitLabSources(sources.gitlab, value, today);
+      else if (!sources[name] || Date.parse(value.updatedAt) > Date.parse(sources[name].updatedAt)) sources[name] = value;
+    }
     function rememberSources(saved) {
-      if (!validSnapshot(saved, username) || saved.version !== SNAPSHOT_VERSION || !saved.sources) return;
+      if (!saved || ![3, SNAPSHOT_VERSION].includes(saved.version) || !saved.sources) return;
       for (const name of ['github', 'gitlab']) {
         const value = saved.sources[name];
-        if (validSource(value, name === 'github' ? 7 : 0) &&
-            (name === 'github' || (gitlabUsername && value.username === gitlabUsername && value.timezone === timezone)) &&
-            (!sources[name] || Date.parse(value.updatedAt) > Date.parse(sources[name].updatedAt))) sources[name] = value;
+        if (name !== 'github' || saved.username === username) rememberSource(name, value);
       }
     }
-    try { rememberSources(JSON.parse(await fs.readFile(cachePath, 'utf8'))); } catch (_) { /* No saved source cache. */ }
+    // Migrate trusted source records even if the garden/GitHub account changed.
+    try {
+      for (const file of await fs.readdir(path.dirname(cachePath))) {
+        if (!file.endsWith('.json')) continue;
+        try { rememberSources(JSON.parse(await fs.readFile(path.join(path.dirname(cachePath), file), 'utf8'))); }
+        catch (_) { /* Ignore an unreadable legacy cache, not other sources. */ }
+      }
+    } catch (_) { /* No cache directory on a clean build. */ }
+    // Keep source caches independent of the garden's display/GitHub account.
+    // Changing that account must not discard confirmed GitLab commit history.
+    for (const [name, account] of [['github', username], ['gitlab', gitlabUsername]]) {
+      if (!account) continue;
+      try {
+        const value = JSON.parse(await fs.readFile(path.join(path.dirname(cachePath), `${name}-${encodeURIComponent(account)}.json`), 'utf8'));
+        rememberSource(name, value);
+      } catch (_) { /* This source has not been cached yet. */ }
+    }
+    try { rememberSource('gitlab', JSON.parse(await fs.readFile(gitlabSnapshotPath, 'utf8'))); }
+    catch (_) { /* An initial build need not have a committed GitLab snapshot. */ }
     if (gitlabUsername) {
       try {
         const response = await fetch(`https://${encodeURIComponent(gitlabUsername)}.gitlab.io/garden/data.json`, {
@@ -170,15 +230,18 @@ async function generate(hexo, options = {}) {
       sources.github = { updatedAt: new Date().toISOString(), contributions: parseCalendar(await response.text()) };
     } catch (error) {
       hexo.log.warn(`[pixel-garden] ${error.message}; using local/cache fallback if available`);
-      stale = Boolean(sources.github);
+      stale = true;
     }
     if (gitlabUsername) {
       try {
-        const contributions = await fetchGitLabContributions(gitlabUsername, timezone, today);
-        sources.gitlab = { username: gitlabUsername, timezone, updatedAt: new Date().toISOString(), contributions };
+        sources.gitlab = await fetchGitLabContributions(gitlabUsername, timezone, today, sources.gitlab);
+        if (sources.gitlab.stale) {
+          stale = true;
+          hexo.log.warn(`[pixel-garden] ${sources.gitlab.errors[0]}; retained confirmed GitLab commits`);
+        }
       } catch (error) {
         hexo.log.warn(`[pixel-garden] ${error.message}; using available snapshots`);
-        stale ||= Boolean(sources.gitlab);
+        stale = true;
       }
     }
 
@@ -187,17 +250,28 @@ async function generate(hexo, options = {}) {
       const value = JSON.parse(await fs.readFile(localSnapshotPath, 'utf8'));
       if (validSnapshot(value, username)) localSnap = value;
     } catch (_) { /* Optional local git snapshot. */ }
+    if (localSnap) sources.local = { updatedAt: localSnap.updatedAt, contributions: localSnap.contributions };
     if (sources.github || sources.gitlab || localSnap) {
-      const contributions = mergeContributions(sources.github?.contributions, sources.gitlab?.contributions, today);
+      const contributions = mergeContributions(sources.github?.contributions, sources.gitlab?.contributions);
       const updatedAt = [sources.github?.updatedAt, sources.gitlab?.updatedAt, localSnap?.updatedAt].filter(Boolean).sort().at(-1);
       snapshot = { username, updatedAt, source: 'merged', version: SNAPSHOT_VERSION, sources,
-        contributions: mergeContributions(contributions, localSnap?.contributions, today), unavailable: false, stale };
+        contributions: mergeContributions(contributions, localSnap?.contributions), unavailable: false, stale };
+    }
+    for (const [name, source] of Object.entries(sources)) {
+      if (name === 'local') continue;
+      const account = name === 'github' ? username : gitlabUsername;
+      try {
+        await saveCache(path.join(path.dirname(cachePath), `${name}-${encodeURIComponent(account)}.json`), source);
+      } catch (error) { hexo.log.warn(`[pixel-garden] Could not save ${name} cache: ${error.message}`); }
     }
   }
+  // Source time does not change on failure. The revision also tracks coverage
+  // and stale-state changes so browser caches cannot mask a failed refresh.
+  delete snapshot.revision;
+  snapshot.revision = createHash('sha256').update(JSON.stringify(snapshot)).digest('hex').slice(0, 20);
   if (options.snapshot === undefined && !snapshot.unavailable) {
     try {
-      await fs.mkdir(path.dirname(cachePath), { recursive: true });
-      await fs.writeFile(cachePath, JSON.stringify(snapshot));
+      await saveCache(cachePath, snapshot);
     } catch (error) { hexo.log.warn(`[pixel-garden] Could not save cache: ${error.message}`); }
   }
   const root = hexo.config.root || '/';

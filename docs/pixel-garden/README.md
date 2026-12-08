@@ -72,7 +72,8 @@
 ```yaml
 pixel_garden:
   enable: true
-  username: rD227
+  username: xusu616
+  gitlab_username: xusu616
   timezone: Asia/Shanghai
   hemisphere: north # north / south
   live_refresh: true
@@ -82,9 +83,13 @@ pixel_garden:
 
 ## 数据与更新
 
-- 构建时读取 [GitHub 的公开贡献日历](https://github.com/users/rD227/contributions)，不需要令牌。日期和贡献数保留 GitHub 的统计口径；配置时区决定组件的“今天”和周边界，并不重新归属 GitHub 已统计的贡献。
+- 构建时读取配置账号的 [GitHub 公开贡献日历](https://github.com/users/xusu616/contributions)，不需要令牌。当前账号为 `xusu616`，旧账号历史保留在本地快照中。日期和贡献数保留 GitHub 的统计口径；配置时区决定组件的“今天”和周边界，并不重新归属 GitHub 已统计的贡献。
 - 配置 `gitlab_username` 后，构建器通过 GitLab 的公开推送记录发现仓库，再查询该账号的提交。提交按完整 SHA 去重，并按配置时区归入作者日期。GitLab 数据随网站构建更新。GitHub、本地历史和 GitLab 每日取最大值，避免重复累加。
-- GitHub 和 GitLab 分别缓存。来源暂时不可用时，沿用该来源上次成功的数据，恢复后允许计数下调。旧版含推送计数的快照不会用于新版统计。
+- GitHub 和 GitLab 在 `.cache/pixel-garden/` 分别保存来源缓存。GitLab 额外保存各仓库的完整提交 SHA 和作者日期；推送事件未变化的仓库复用缓存，减少请求。一个仓库全部分页成功后才替换它的缓存；失败保留该仓库旧记录及其他已成功仓库，遇到 HTTP 429 停止本轮请求，下次构建接着更新。
+- 每日结果始终取 `max(GitHub, GitLab, 本地历史)`，不将几个来源相加；GitLab 内部按完整 SHA 跨仓库去重。部分成功时保留失败仓库的旧记录并标记缓存状态；来源的不同版本按仓库明细重新汇总，避免旧总数抬高已确认的下调。版本 4 继续读取可信的版本 3 分来源缓存，早期含推送计数的混合快照不会用于新版统计。
+- `source/garden/gitlab-snapshot.json` 保存实际抓取的公开仓库来源快照，包含各仓库的提交 SHA 和作者日期。它随仓库提交，供没有 `.cache` 的 CI 冷构建读取；新抓取结果继续写独立缓存和发布的 `garden/data.json`。网页缓存使用内容修订号识别来源覆盖和失败状态的变化，不把来源数据时间当作快照身份。
+- 浏览器手动采集的 GitLab 贡献日历在 `local-snapshot.json` 的 `browserCalendar` 中保留地址、采集时间和原始每日值，并与本地历史取 max 后归档。日历统计的是贡献活动（可包含标签推送），提交来源按 SHA 统计，两者不相加。缓存文件先写临时文件，再原子替换旧文件，写入失败时保留旧缓存。
+- 只有完整抓取到的日历或 GitLab 仓库集合才能确认零贡献；未知日期保持 `?`。GitHub 实时刷新也保留 GitLab 的失败状态和缓存计数，不会把整体误标为全部更新。
 - 生成 `garden/data.json`、`garden/config.json` 与 `garden/week.svg`。构建失败时尝试读取 `.cache/pixel-garden/` 的本地缓存，并标记缓存状态；全无数据时显示不可用状态。
 - 可选的访客端更新使用 [GitHub Contributions API](https://github.com/grubersjoe/github-contributions-api)，这是独立的开源公共服务，并非 GitHub 官方 API；它缓存约一小时。组件也缓存一小时，访客请求不包含凭据，数据中只有日期和数量。禁用 `live_refresh` 可只使用本地生成的数据。
 - 公共 API 超时、离线、浏览器禁用存储时，仍可使用本地快照。页面标注数据更新时间，旧快照标注“缓存”，本周缺失数据标注待更新。

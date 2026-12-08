@@ -126,6 +126,13 @@ html[data-theme="dark"] { color-scheme: dark; }
   --pixel-quilt-edge: #B27F68;
   --pixel-food: #C4785A;
   --pixel-zzz: #B7ADB0;
+  --pixel-hat: #D9655C;
+  --pixel-hat-shade: #C2524B;
+  --pixel-hat-edge: #A8463F;
+  --pixel-trim: #FFFFFF;
+  --pixel-trim-edge: #D8C8C0;
+  --pixel-holly: #5F9A6E;
+  --pixel-berry: #C9403A;
 }
 
 [data-theme="dark"] {
@@ -145,6 +152,13 @@ html[data-theme="dark"] { color-scheme: dark; }
   --pixel-quilt-edge: #6B4E40;
   --pixel-food: #9A5C43;
   --pixel-zzz: #6E656A;
+  --pixel-hat: #BD5A52;
+  --pixel-hat-shade: #A44B44;
+  --pixel-hat-edge: #86403A;
+  --pixel-trim: #E6DCDC;
+  --pixel-trim-edge: #A59A9B;
+  --pixel-holly: #5B8A66;
+  --pixel-berry: #C0453E;
 }
 
 /* Swap pixel frames without opacity layers: compositing overlapping SVG

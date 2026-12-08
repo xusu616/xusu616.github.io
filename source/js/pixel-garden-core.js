@@ -66,6 +66,58 @@
   }
 
   // Missing dates stay unknown. Future dates are never treated as zero contributions.
+  function gitLabProjects(source) {
+    const projects = {};
+    for (const [id, project] of Object.entries(source && source.projects || {})) {
+      if (/^\d+$/.test(id) && project && Number.isFinite(Date.parse(project.updatedAt)) &&
+          Array.isArray(project.commits) && project.commits.every(commit =>
+            commit && typeof commit.id === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(commit.date))) projects[id] = project;
+    }
+    return projects;
+  }
+
+  // Merge versions of one source by repository ownership, not by daily max.
+  // Daily max is reserved for different sources (GitHub/GitLab/local history).
+  function mergeGitLabSources(previous, incoming, today) {
+    const sources = [previous, incoming].sort((a, b) => Date.parse(a.updatedAt) - Date.parse(b.updatedAt));
+    const latest = sources[1];
+    const coverages = sources.map(source => source.coverage || (source.projects && !source.stale ?
+      { updatedAt: source.updatedAt, contributions: source.contributions, projectIds: Object.keys(gitLabProjects(source)) } : null))
+      .filter(Boolean).sort((a, b) => Date.parse(a.updatedAt) - Date.parse(b.updatedAt));
+    const coverage = coverages.at(-1);
+    const projects = {};
+    for (const source of sources) {
+      for (const [id, project] of Object.entries(gitLabProjects(source))) {
+        if (coverage && !coverage.projectIds.includes(id) && Date.parse(project.updatedAt) <= Date.parse(coverage.updatedAt)) continue;
+        if (!projects[id] || Date.parse(project.updatedAt) > Date.parse(projects[id].updatedAt)) projects[id] = project;
+      }
+    }
+    // A v3 aggregate has no per-repository ownership. Preserve it only until a
+    // newer complete collection supersedes that legacy coverage.
+    const baselines = sources.map(source => source.projects ? source.baseline : source).filter(Boolean)
+      .sort((a, b) => Date.parse(a.updatedAt) - Date.parse(b.updatedAt));
+    let baseline = baselines.at(-1);
+    if (baseline && coverage && Date.parse(coverage.updatedAt) >= Date.parse(baseline.updatedAt)) baseline = undefined;
+    const counts = new Map();
+    const earliest = shiftDate(today, -730);
+    for (const day of coverage && coverage.contributions || []) {
+      if (day.date <= today) counts.set(day.date, day.date < earliest ? day.count : 0);
+    }
+    const seen = new Set();
+    for (const project of Object.values(projects)) {
+      for (const commit of project.commits) {
+        if (seen.has(commit.id) || commit.date < earliest || commit.date > today) continue;
+        seen.add(commit.id);
+        counts.set(commit.date, (counts.get(commit.date) || 0) + 1);
+      }
+    }
+    for (const day of baseline && baseline.contributions || []) {
+      counts.set(day.date, Math.max(counts.get(day.date) || 0, day.count));
+    }
+    return { ...latest, projects, baseline, coverage,
+      contributions: [...counts].map(([date, count]) => ({ date, count })).sort((a, b) => a.date.localeCompare(b.date)) };
+  }
+
   function countMap(contributions) {
     const counts = new Map();
     for (const item of contributions || []) {
@@ -307,5 +359,5 @@
     return `<svg xmlns="http://www.w3.org/2000/svg" width="280" height="208" viewBox="0 0 280 208" role="img" aria-label="${escape(`${username} · ${total}`)}"><rect width="280" height="208" rx="12" fill="#fffaf3"/><g font-family="system-ui, sans-serif" fill="#655a47"><text x="16" y="26" font-size="14" font-weight="600">${VIEW_TITLES.week}</text><text x="264" y="25" font-size="11" text-anchor="end">${PALETTES[week.season].label}</text><text x="16" y="45" font-size="10">${date}</text></g><svg x="16" y="55" width="248" height="124" viewBox="0 0 224 112">${renderScene(week).replace(/^<svg[^>]*>|<\/svg>$/g, '')}</svg><text x="16" y="196" font-family="system-ui, sans-serif" font-size="11" fill="#655a47">${escape(total)} · @${escape(username)}</text></svg>`;
   }
 
-  return { PALETTES, STAGES, VIEW_TITLES, WEEKDAYS, escape, dateKey, shiftDate, shiftMonth, seasonFor, stageFor, decorationFor, specialDatesFor, makeWeek, makeMonth, dayDescription, renderScene, renderMonth, renderWeather, renderBadge };
+  return { PALETTES, STAGES, VIEW_TITLES, WEEKDAYS, escape, dateKey, shiftDate, shiftMonth, seasonFor, stageFor, decorationFor, specialDatesFor, gitLabProjects, mergeGitLabSources, makeWeek, makeMonth, dayDescription, renderScene, renderMonth, renderWeather, renderBadge };
 });
