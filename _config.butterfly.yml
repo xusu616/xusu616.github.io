@@ -1121,12 +1121,9 @@ inject:
           background: #0052a3;
         }
 
-        /* 白天模式下代码块字体加深（默认） */
-        :root {
+        /* 仅在白天加深代码文字，夜间沿用 Butterfly 的前景色 */
+        html[data-theme="light"] {
           --hl-color: #1a1a1a;
-        }
-        figure.highlight code {
-          color: #1a1a1a;
         }
 
         /* 深色代码块模式（通过 .dark-code 类触发） */
