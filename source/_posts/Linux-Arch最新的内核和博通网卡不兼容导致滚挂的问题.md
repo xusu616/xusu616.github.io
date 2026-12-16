@@ -51,3 +51,11 @@ sysrq_always_enabled systemd.unit=multi-user.target loglevel=7 module_blacklist=
 ```
 
 ~~等等我改了驱动要重启一下电脑~~
+
+ennnmmmm然后就可以进入系统了，然后直接尝试了usb网络共享 ~这个我本来就下载好了的  如果什么网络连接的办法都没有的话就只能进live usb修了~
+
+然后下载了lts的内核，其实并不大，相当于一个手机的boot镜像那么大
+
+然后就可以正常启动了
+
+发现其实更新了 patch2/还是patch1的更新的内核之后其实就能用了
