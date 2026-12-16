@@ -18,9 +18,9 @@ excerpt: 最新的patch2内核解决了这个问题，不过对于带有闭源�
 
 gayhub上面几乎有一样的类似的网卡报错
 
-https://github.com/omacom/omarchy/discussions/6401?utm_source=chatgpt.com
+https://github.com/omacom/omarchy/discussions/6401
 -
-https://github.com/omacom/omarchy/issues/11859?utm_source=chatgpt.com
+https://github.com/omacom/omarchy/issues/11859
 
 ```bash
 memcpy: detected field-spanning write
